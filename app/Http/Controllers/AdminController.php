@@ -16,6 +16,7 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
 use Illuminate\View\View;
 
 class AdminController extends Controller
@@ -53,7 +54,7 @@ class AdminController extends Controller
 
     public function package(Request $request): RedirectResponse
     {
-        $data = $request->validate(['name' => 'required|string|max:100', 'price' => 'required|integer|min:10000|max:100000000', 'credits' => 'required|integer|min:1|max:1000', 'description' => 'nullable|string|max:500', 'active' => 'required|boolean']);
+        $data = $request->validate(['name' => 'required|string|max:100', 'price' => ['required', 'integer', 'min:0', 'max:100000000', Rule::when($request->integer('price') > 0, 'min:10000')], 'credits' => 'required|integer|min:1|max:1000', 'description' => 'nullable|string|max:500', 'active' => 'required|boolean']);
         Package::create($data);
         $this->audit($request, 'package.create', 'package', $data['name']);
 

@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\CreditEntry;
 use App\Models\Package;
 use App\Models\Purchase;
 use App\Models\User;
@@ -18,14 +19,33 @@ use Illuminate\View\View;
 
 class PurchaseController extends Controller
 {
-    public function index(): View
+    public function index(Request $request): View
     {
-        return view('purchases.packages', ['packages' => Package::where('active', true)->orderBy('price')->get()]);
+        $company = $request->user()->company;
+
+        return view('purchases.packages', ['packages' => Package::where('active', true)->orderBy('price')->get(), 'freePackageClaimed' => $company && CreditEntry::where('operation_key', 'free-package:'.$company->id)->exists()]);
     }
 
     public function store(Request $request, Package $package, MidtransPayments $payments): RedirectResponse
     {
         abort_unless($package->active && $request->user()->company?->canPublish(), 403, 'Perusahaan harus aktif dan terverifikasi.');
+        if ($package->price == 0) {
+            $claimed = DB::transaction(function () use ($request, $package): bool {
+                $user = User::whereKey($request->user()->id)->lockForUpdate()->firstOrFail();
+                $company = $user->company()->lockForUpdate()->firstOrFail();
+                $package = Package::whereKey($package->id)->lockForUpdate()->firstOrFail();
+                abort_unless($package->active && $package->price == 0 && $company->canPublish(), 403, 'Perusahaan harus aktif dan terverifikasi, dan paket gratis harus aktif.');
+                $entry = CreditEntry::firstOrCreate(['operation_key' => 'free-package:'.$company->id], ['user_id' => $user->id, 'amount' => $package->credits, 'type' => 'FREE_PACKAGE', 'reason' => 'Klaim paket gratis '.$package->name]);
+                if (! $entry->wasRecentlyCreated) {
+                    return false;
+                }
+                $user->increment('credits', $package->credits);
+
+                return true;
+            }, 3);
+
+            return to_route('packages')->with('success', $claimed ? 'Paket gratis berhasil diklaim. Kredit publikasi sudah ditambahkan.' : 'Perusahaan ini sudah pernah mengklaim paket gratis.');
+        }
         if (! config('services.midtrans.server_key') || ! config('services.midtrans.merchant_id')) {
             return back()->withErrors(['payment' => 'Pembayaran Midtrans belum diaktifkan.']);
         }
