@@ -68,7 +68,7 @@ class FreePackageTest extends TestCase
 
     public function test_free_package_grants_credits_once_without_midtrans(): void
     {
-        config(['services.midtrans.server_key' => null, 'services.midtrans.merchant_id' => null]);
+        config(['services.midtrans.server_key' => null, 'services.midtrans.merchant_id' => null, 'sharekerja.payment_whatsapp_number' => '6280000000000']);
         Http::preventStrayRequests();
         $recruiter = $this->account(Role::RECRUITER);
         Company::factory()->create(['owner_user_id' => $recruiter->id]);
@@ -90,7 +90,7 @@ class FreePackageTest extends TestCase
         $this->assertDatabaseCount('purchases', 0);
         $this->get(route('packages'))->assertSee('Sudah diklaim')->assertDontSee('Klaim gratis')
             ->assertDontSee('action="'.route('purchases.store', $package).'"', false)
-            ->assertSee('action="'.route('purchases.store', $paid).'"', false);
+            ->assertSee('action="'.route('purchases.store', $paid).'"', false)->assertSee('Pesan via WhatsApp');
         $this->get(route('dashboard'))->assertSee('Klaim paket gratis Free');
         $this->artisan('credits:audit')->assertSuccessful();
         Http::assertNothingSent();

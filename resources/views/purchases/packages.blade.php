@@ -12,8 +12,10 @@
         @if(auth()->user()->company?->canPublish())
             @if($isFree && $freePackageClaimed)
                 <button type="button" class="btn btn-outline-primary w-100 mt-auto" disabled>Sudah diklaim</button>
+            @elseif(!$isFree && !$paidOrdersAvailable)
+                <p class="small text-secondary mt-auto mb-0">Pemesanan via WhatsApp belum tersedia. Silakan coba lagi nanti.</p>
             @else
-                <form action="{{ route('purchases.store',$package) }}" method="post" class="mt-auto">@csrf<button class="btn btn-primary w-100">{{ $isFree ? 'Klaim gratis →' : 'Beli melalui Midtrans →' }}</button></form>
+                <form action="{{ route('purchases.store',$package) }}" method="post" class="mt-auto">@csrf<button class="btn btn-primary w-100">{{ $isFree ? 'Klaim gratis →' : 'Pesan via WhatsApp →' }}</button></form>
             @endif
         @else
             <a href="{{ route('recruiter.company') }}" class="btn btn-outline-primary mt-auto">Periksa profil perusahaan →</a>

@@ -86,6 +86,7 @@ Route::middleware('auth')->group(function () {
         Route::post('/packages/{package}/toggle', [AdminController::class, 'togglePackage'])->name('admin.packages.toggle');
         Route::post('/reports/{report}', [AdminController::class, 'report'])->name('admin.reports');
         Route::post('/users/{user}', [AdminController::class, 'user'])->name('admin.users');
+        Route::post('/purchases/{purchase}/confirm', [AdminController::class, 'confirmPayment'])->name('admin.purchases.confirm');
         Route::post('/purchases/{purchase}/refund', [AdminController::class, 'refund'])->name('admin.refund');
     });
 });

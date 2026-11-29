@@ -15,6 +15,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\TestCase;
 
 class MidtransPaymentsTest extends TestCase
@@ -25,6 +26,7 @@ class MidtransPaymentsTest extends TestCase
     {
         parent::setUp();
         config(['services.midtrans.server_key' => 'test-key', 'services.midtrans.merchant_id' => 'test-merchant', 'services.midtrans.is_production' => false]);
+        config(['sharekerja.payment_whatsapp_number' => '6280000000000']);
         Http::preventStrayRequests();
     }
 
@@ -54,36 +56,35 @@ class MidtransPaymentsTest extends TestCase
         return ['order_id' => $purchase->reference, 'status_code' => '200', 'gross_amount' => '100000.00', 'signature_key' => hash('sha512', $purchase->reference.'200100000.00test-key')];
     }
 
-    public function test_checkout_reuses_order_and_uses_server_price_and_basic_auth(): void
+    public function test_checkout_uses_saved_order_and_basic_auth(): void
     {
         $purchase = $this->purchase();
         Http::fake([
             'app.sandbox.midtrans.com/*' => Http::response(['token' => 'snap-token', 'redirect_url' => 'https://app.sandbox.midtrans.com/snap/v2/vtweb/snap-token']),
-            'api.sandbox.midtrans.com/*' => Http::response(['status_code' => '404']),
         ]);
-        $this->actingAs($purchase->user)->post(route('purchases.store', $purchase->package_id), ['amount' => 1, 'credits' => 999])->assertSessionHasNoErrors()->assertRedirect(route('purchases.show', $purchase));
-        $this->post(route('purchases.store', $purchase->package_id))->assertSessionHasNoErrors()->assertRedirect(route('purchases.show', $purchase));
+        app(MidtransPayments::class)->invoice($purchase);
+        app(MidtransPayments::class)->invoice($purchase);
         $this->assertSame(1, Purchase::count());
         $this->assertNull($purchase->fresh()->provider_id);
         $this->assertSame(0, $purchase->user->fresh()->credits);
         Http::assertSent(fn (Request $request): bool => $request->method() === 'POST' && $request->url() === 'https://app.sandbox.midtrans.com/snap/v1/transactions' && $request['transaction_details']['order_id'] === $purchase->reference && $request['transaction_details']['gross_amount'] === 100000 && $request['callbacks']['finish'] === route('purchases.show', $purchase) && $request->hasHeader('Authorization', 'Basic '.base64_encode('test-key:')));
         $this->assertCount(1, Http::recorded(fn (Request $request): bool => $request->method() === 'POST'));
-        $this->get(route('purchases.show', $purchase).'?transaction_status=settlement')->assertOk()->assertSee('Midtrans')->assertSee('Sandbox')->assertDontSee('test-key');
+        $this->actingAs($purchase->user)->get(route('purchases.show', $purchase).'?transaction_status=settlement')->assertOk()->assertSee('Midtrans')->assertSee('Sandbox')->assertDontSee('test-key');
         $this->assertSame(0, $purchase->user->fresh()->credits);
     }
 
-    public function test_new_purchase_is_marked_as_midtrans_and_legacy_order_is_not_reused(): void
+    public function test_new_purchase_uses_whatsapp_and_legacy_order_is_not_reused(): void
     {
         $legacy = $this->purchase();
         $legacy->update(['provider' => null, 'checkout_url' => 'https://legacy.example/checkout']);
-        Http::fake(['app.sandbox.midtrans.com/*' => Http::response(['redirect_url' => 'https://app.sandbox.midtrans.com/snap/v2/vtweb/new-order'])]);
+        Http::fake();
         $this->actingAs($legacy->user)->get(route('purchases.show', $legacy))->assertOk()->assertSee('sebelum perpindahan')->assertDontSee('https://legacy.example/checkout');
         $this->post(route('purchases.refresh', $legacy))->assertUnprocessable();
-        Http::assertNothingSent();
-        $this->post(route('purchases.store', $legacy->package_id))->assertSessionHasNoErrors()->assertRedirect();
+        $this->post(route('purchases.store', $legacy->package_id))->assertSessionHasNoErrors()->assertRedirectContains('https://wa.me/');
         $this->assertSame(2, Purchase::count());
-        $this->assertSame('midtrans', Purchase::latest('id')->first()->provider);
+        $this->assertSame(Purchase::PROVIDER_MANUAL, Purchase::latest('id')->first()->provider);
         $this->assertNull($legacy->fresh()->provider);
+        Http::assertNothingSent();
     }
 
     public function test_invalid_signature_is_rejected_before_provider_is_contacted(): void
@@ -213,37 +214,51 @@ class MidtransPaymentsTest extends TestCase
         $this->assertSame(0, CreditEntry::count());
     }
 
-    public function test_temporary_failure_preserves_order_and_refresh_can_retry_checkout(): void
+    public function test_pending_midtrans_checkout_must_be_checked_before_ordering_via_whatsapp(): void
     {
         $purchase = $this->purchase();
+        $purchase->update(['checkout_url' => 'https://app.sandbox.midtrans.com/snap/v2/vtweb/existing']);
         Http::fake([
-            'api.sandbox.midtrans.com/*' => Http::response(['status_code' => '404']),
-            'app.sandbox.midtrans.com/*' => Http::sequence()->pushStatus(503)->push(['redirect_url' => 'https://app.sandbox.midtrans.com/snap/v2/vtweb/recovered']),
+            'api.sandbox.midtrans.com/*' => Http::sequence()->pushStatus(503)->push(array_replace($this->invoice($purchase), ['transaction_status' => 'expire', 'status_code' => '407'])),
         ]);
-        $this->actingAs($purchase->user)->post(route('purchases.store', $purchase->package_id))->assertSessionHasErrors('payment');
+        $invoice = route('purchases.show', $purchase);
+        $this->actingAs($purchase->user)->post(route('purchases.store', $purchase->package_id))->assertRedirect($invoice)->assertSessionHasErrors('payment');
+        $this->get($invoice)->assertOk()->assertSee('Tanya admin via WhatsApp');
+        $this->post(route('purchases.refresh', $purchase))->assertSessionHasErrors('payment');
+        $this->assertSame('PENDING', $purchase->fresh()->status);
         $this->post(route('purchases.refresh', $purchase))->assertSessionHasNoErrors();
-        $this->assertSame(1, Purchase::count());
-        $this->assertSame('https://app.sandbox.midtrans.com/snap/v2/vtweb/recovered', $purchase->fresh()->checkout_url);
-        Http::assertSent(fn (Request $request): bool => $request->method() === 'POST' && $request['transaction_details']['order_id'] === $purchase->reference);
+        $this->assertSame('EXPIRED', $purchase->fresh()->status);
+        $this->post(route('purchases.store', $purchase->package_id))->assertRedirectContains('https://wa.me/');
+        $this->assertSame(2, Purchase::count());
+        Http::assertSentCount(2);
     }
 
-    public function test_checkout_rejects_untrusted_redirect_and_hides_provider_errors(): void
+    public function test_midtrans_refresh_does_not_open_a_new_gateway_checkout(): void
+    {
+        $purchase = $this->purchase();
+        Http::fake(['api.sandbox.midtrans.com/*' => Http::response(['status_code' => '404'])]);
+        $this->actingAs($purchase->user)->post(route('purchases.refresh', $purchase))->assertSessionHasNoErrors();
+        $this->assertNull($purchase->fresh()->checkout_url);
+        $this->post(route('purchases.store', $purchase->package_id))->assertRedirectContains('https://wa.me/');
+        Http::assertSentCount(1);
+    }
+
+    public function test_checkout_rejects_untrusted_redirect(): void
     {
         $purchase = $this->purchase();
         Http::fake([
-            'api.sandbox.midtrans.com/*' => Http::response(['status_code' => '404']),
             'app.sandbox.midtrans.com/*' => Http::response(['redirect_url' => 'https://app.sandbox.midtrans.com.evil.example/checkout']),
         ]);
-        $this->actingAs($purchase->user)->post(route('purchases.store', $purchase->package_id))->assertSessionHasErrors('payment');
-        $this->assertNull($purchase->fresh()->checkout_url);
-        $this->assertSame(0, CreditEntry::count());
+        $this->expectException(HttpException::class);
+        $this->expectExceptionMessage('Checkout Midtrans tidak valid.');
+        app(MidtransPayments::class)->invoice($purchase);
     }
 
-    public function test_missing_config_and_other_users_cannot_start_or_refresh_payment(): void
+    public function test_missing_config_and_other_users_cannot_refresh_midtrans_payment(): void
     {
         $purchase = $this->purchase();
         config(['services.midtrans.server_key' => null]);
-        $this->actingAs($purchase->user)->post(route('purchases.store', $purchase->package_id))->assertSessionHasErrors('payment');
+        $this->actingAs($purchase->user)->post(route('purchases.refresh', $purchase))->assertSessionHasErrors('payment');
         $this->actingAs(User::factory()->create())->post(route('purchases.refresh', $purchase))->assertForbidden();
         $this->get(route('purchases.show', $purchase))->assertForbidden();
         $this->assertSame(1, Purchase::count());

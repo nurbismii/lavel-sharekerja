@@ -23,10 +23,14 @@ class PurchaseController extends Controller
     {
         $company = $request->user()->company;
 
-        return view('purchases.packages', ['packages' => Package::where('active', true)->orderBy('price')->get(), 'freePackageClaimed' => $company && CreditEntry::where('operation_key', 'free-package:'.$company->id)->exists()]);
+        return view('purchases.packages', [
+            'packages' => Package::where('active', true)->orderBy('price')->get(),
+            'freePackageClaimed' => $company && CreditEntry::where('operation_key', 'free-package:'.$company->id)->exists(),
+            'paidOrdersAvailable' => $this->whatsappNumber() !== null,
+        ]);
     }
 
-    public function store(Request $request, Package $package, MidtransPayments $payments): RedirectResponse
+    public function store(Request $request, Package $package): RedirectResponse
     {
         abort_unless($package->active && $request->user()->company?->canPublish(), 403, 'Perusahaan harus aktif dan terverifikasi.');
         if ($package->price == 0) {
@@ -46,42 +50,52 @@ class PurchaseController extends Controller
 
             return to_route('packages')->with('success', $claimed ? 'Paket gratis berhasil diklaim. Kredit publikasi sudah ditambahkan.' : 'Perusahaan ini sudah pernah mengklaim paket gratis.');
         }
-        if (! config('services.midtrans.server_key') || ! config('services.midtrans.merchant_id')) {
-            return back()->withErrors(['payment' => 'Pembayaran Midtrans belum diaktifkan.']);
+        $number = $this->whatsappNumber();
+        if ($number === null) {
+            return to_route('packages')->withErrors(['payment' => 'Pemesanan via WhatsApp belum tersedia. Silakan coba lagi nanti.']);
         }
-        $purchase = DB::transaction(function () use ($request, $package) {
-            User::whereKey($request->user()->id)->lockForUpdate()->firstOrFail();
+        $purchase = DB::transaction(function () use ($request, $package): Purchase {
+            $user = User::whereKey($request->user()->id)->lockForUpdate()->firstOrFail();
+            $company = $user->company()->lockForUpdate()->firstOrFail();
+            $package = Package::whereKey($package->id)->lockForUpdate()->firstOrFail();
+            abort_unless($package->active && $package->price > 0 && $company->canPublish(), 403, 'Perusahaan harus aktif dan terverifikasi, dan paket berbayar harus aktif.');
 
-            return Purchase::firstOrCreate(['user_id' => $request->user()->id, 'package_id' => $package->id, 'status' => 'PENDING', 'provider' => 'midtrans'], ['reference' => (string) Str::uuid(), 'package_name' => $package->name, 'amount' => $package->price, 'credits' => $package->credits]);
-        });
-        try {
-            if (! $purchase->wasRecentlyCreated) {
-                $payments->reconcile($purchase);
-            }
-            $payments->invoice($purchase);
-        } catch (\Throwable $exception) {
-            Log::warning('Midtrans request failed', ['purchase_id' => $purchase->id, 'type' => $exception::class]);
+            $midtrans = Purchase::where('user_id', $user->id)->where('package_id', $package->id)
+                ->where('provider', 'midtrans')->where('status', 'PENDING')
+                ->where(fn ($query) => $query->whereNotNull('checkout_url')->orWhereNotNull('provider_id'))
+                ->latest('id')->first();
 
-            return to_route('purchases.show', $purchase)->withErrors(['payment' => 'Status invoice belum dapat dipastikan. Jangan membayar ulang; periksa status atau hubungi admin.']);
+            return $midtrans ?? Purchase::firstOrCreate(
+                ['user_id' => $user->id, 'package_id' => $package->id, 'status' => 'PENDING', 'provider' => Purchase::PROVIDER_MANUAL],
+                ['reference' => (string) Str::uuid(), 'package_name' => $package->name, 'amount' => $package->price, 'credits' => $package->credits],
+            );
+        }, 3);
+
+        if ($purchase->provider === 'midtrans') {
+            return to_route('purchases.show', $purchase)->withErrors(['payment' => 'Periksa invoice Midtrans ini sebelum membuat pesanan transfer untuk paket yang sama.']);
         }
 
-        return to_route('purchases.show', $purchase);
+        return redirect()->away($this->whatsappUrl($purchase, $number));
     }
 
     public function show(Request $request, Purchase $purchase): View
     {
         abort_unless($purchase->user_id === $request->user()->id || $request->user()->can('admin'), 403);
 
-        return view('purchases.show', compact('purchase'));
+        $number = $this->whatsappNumber();
+        $whatsappUrl = $number !== null && $purchase->status === 'PENDING' && $purchase->user_id === $request->user()->id
+            ? $this->whatsappUrl($purchase, $number)
+            : null;
+
+        return view('purchases.show', compact('purchase', 'whatsappUrl'));
     }
 
     public function refresh(Request $request, Purchase $purchase, MidtransPayments $payments): RedirectResponse
     {
         abort_unless($purchase->user_id === $request->user()->id || $request->user()->can('admin'), 403);
-        abort_unless($purchase->provider === 'midtrans', 422, 'Transaksi provider lama harus diperiksa oleh admin.');
+        abort_unless($purchase->provider === 'midtrans', 422, 'Pemeriksaan ini hanya berlaku untuk transaksi Midtrans.');
         try {
             $payments->reconcile($purchase);
-            $payments->invoice($purchase);
         } catch (\Throwable $exception) {
             Log::warning('Midtrans request failed', ['purchase_id' => $purchase->id, 'type' => $exception::class]);
 
@@ -109,5 +123,19 @@ class PurchaseController extends Controller
         }
 
         return response()->json(['received' => true]);
+    }
+
+    private function whatsappNumber(): ?string
+    {
+        $number = config('sharekerja.payment_whatsapp_number');
+
+        return is_string($number) && preg_match('/\A[1-9][0-9]{7,14}\z/', $number) ? $number : null;
+    }
+
+    private function whatsappUrl(Purchase $purchase, string $number): string
+    {
+        $message = "Halo Admin ShareKerja, mohon bantuan untuk pembayaran paket {$purchase->package_name} dengan nomor pesanan {$purchase->reference}.";
+
+        return 'https://wa.me/'.$number.'?text='.rawurlencode($message);
     }
 }
